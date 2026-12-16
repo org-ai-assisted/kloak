@@ -144,11 +144,13 @@ def wlsortmorph(obj: tuple[str, str]) -> str:
     return f"{"".join(uid_match_list)}/{"".join(wl_match_list)}"
 
 
-def query_sock_peercred(sock_path: str) -> tuple[str, int] | None:
+def query_sock_pid(sock_path: str) -> str | None:
     """
-    Given a path to a UNIX socket, return (pid, uid) of the program listening on
-    it, taken from the kernel SO_PEERCRED credentials. Both are vouched by the
-    kernel, not asserted by the peer.
+    Given a path to a UNIX socket, return the PID of the program listening on it,
+    taken from the kernel SO_PEERCRED credentials (vouched by the kernel, not
+    asserted by the peer). The peer uid is deliberately NOT used: SO_PEERCRED
+    freezes it at listen() time, so a compositor that drops privileges after
+    listen() (e.g. a kiosk started as root) would report a stale uid.
     """
 
     try:
@@ -164,9 +166,8 @@ def query_sock_peercred(sock_path: str) -> tuple[str, int] | None:
                 struct.calcsize(struct_fmt),
             )
             pid: int
-            uid: int
-            pid, uid, _ = struct.unpack(struct_fmt, rslt_buf)
-            return (str(pid), uid)
+            pid, _, _ = struct.unpack(struct_fmt, rslt_buf)
+            return str(pid)
     except Exception:
         ## Logging not desirable here, socket may have been closed or deleted.
         return None
@@ -295,7 +296,6 @@ def scan(do_log: bool) -> bool:
     ## /proc/<pid> is set by the kernel from the process credentials and cannot be forged by the
     ## owner, so the derived path is a root-built string over one integer: it cannot carry a
     ## newline or any other EnvironmentFile metacharacter, and needs no charset validation.
-    wl_pid_uid_map: dict[str, int] = {}
     xdg_runtime_dir_set: set[str] = set()
     for pid_str in wl_pid_str_list:
         try:
@@ -303,7 +303,6 @@ def scan(do_log: bool) -> bool:
         except Exception:
             ## Logging not desirable here, process may have terminated.
             continue
-        wl_pid_uid_map[pid_str] = compositor_uid
         xdg_runtime_dir_set.add(f"/run/user/{compositor_uid}")
 
     wayland_socket_list: list[tuple[str, str]] = []
@@ -338,27 +337,32 @@ def scan(do_log: bool) -> bool:
     wayland_display_var: str | None = None
     for wayland_socket_item in wayland_socket_list:
         socket_path: str = str(Path(*wayland_socket_item))
-        socket_peercred: tuple[str, int] | None = query_sock_peercred(
-            socket_path
-        )
-        if socket_peercred is None:
+        socket_pid: str | None = query_sock_pid(socket_path)
+        if socket_pid is None:
             continue
-        socket_pid, socket_uid = socket_peercred
 
         ## Accept the socket only when its LISTENING PEER is one of the active-VT compositors
-        ## (kernel SO_PEERCRED pid) AND that peer's uid matches the compositor's /proc owner uid
-        ## -- the same uid the runtime dir was derived from. Both facts are kernel-vouched, so
-        ## neither the socket name nor any environ value can steer kloak to a wrong compositor.
-        if socket_pid not in wl_pid_uid_map:
-            continue
-        if socket_uid != wl_pid_uid_map[socket_pid]:
+        ## (kernel SO_PEERCRED pid). The socket lives in /run/user/<uid>, a 0700 tmpfs owned by
+        ## that uid, so the owner cannot plant a decoy there and the kernel-vouched pid identifies
+        ## the compositor; no owner-controlled value steers kloak to a wrong socket.
+        if socket_pid not in wl_pid_str_list:
             continue
         xdg_runtime_dir_var = wayland_socket_item[0]
         wayland_display_var = wayland_socket_item[1]
         break
 
     if xdg_runtime_dir_var is None or wayland_display_var is None:
-        log_error(do_log, "No Wayland compositors found on active VT!")
+        ## A compositor was found on the active VT (wl_pid_str_list is non-empty) but no Wayland
+        ## socket turned up under its derived /run/user/<uid>. The runtime dir is taken from the
+        ## kernel owner uid by design (Whonix/kloak#59); a compositor using a NON-standard
+        ## XDG_RUNTIME_DIR is not supported, since the only source of that path is the
+        ## owner-writable environment that the injection fix deliberately no longer reads.
+        log_error(
+            do_log,
+            "Found a Wayland compositor on the active VT but no socket under its "
+            "/run/user/<uid> runtime directory (a non-standard XDG_RUNTIME_DIR is "
+            "not supported).",
+        )
         return False
 
     try:
