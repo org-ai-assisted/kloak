@@ -66,7 +66,7 @@ import struct
 import logging
 import time
 from pathlib import Path
-from typing import Pattern, Match, NoReturn
+from typing import Pattern, Match, NoReturn, TextIO
 
 logging.basicConfig(
     format="%(funcName)s: %(levelname)s: %(message)s", level=logging.INFO
@@ -87,6 +87,32 @@ known_compositor_list: list[str] = [
 ]
 
 kloak_env_save_str: str = "/run/kloak_wl_compositor_data"
+
+## The values written to the kloak_env_save_str systemd EnvironmentFile are derived from an
+## unprivileged user: XDG_RUNTIME_DIR comes from a compositor's /proc/<pid>/environ and
+## WAYLAND_DISPLAY from a user-chosen socket filename. systemd reads that file line by line as
+## KEY=value, so a newline in a value injects an attacker-chosen assignment into the root
+## kloak.service environment (Whonix/kloak#59). Accept only values whose charset cannot carry a
+## newline (or other EnvironmentFile metacharacter); re.fullmatch anchors the whole value and
+## re.DOTALL is not set, so an embedded or trailing newline is rejected. Filtering at the source
+## (not just at the write) keeps a planted malicious socket from poisoning an otherwise valid
+## compositor: a bad candidate is skipped and the scan continues.
+xdg_runtime_dir_re: Pattern = re.compile(r"/[A-Za-z0-9._/-]+")
+wayland_display_re: Pattern = re.compile(r"wayland-[A-Za-z0-9._-]+")
+
+
+def write_env_line(output_file: TextIO, key: str, value: str) -> None:
+    """
+    Write one KEY=value line to the kloak_env_save_str systemd EnvironmentFile. The dynamic
+    values are validated at their source (xdg_runtime_dir_re / wayland_display_re), so a value
+    that could break out of its line here is a logic error, not untrusted input: assert the
+    EnvironmentFile invariant (no line break, no NUL) as a backstop.
+    """
+
+    assert "\n" not in value
+    assert "\r" not in value
+    assert "\0" not in value
+    print(f"{key}={value}", file=output_file)
 
 
 def wlsortmorph(obj: tuple[str, str]) -> str:
@@ -283,7 +309,9 @@ def scan(do_log: bool) -> bool:
                 ## Logging not desirable here, process may have invalid text
                 ## in its environment file.
                 continue
-            if current_process_env_str != "":
+            ## See xdg_runtime_dir_re: XDG_RUNTIME_DIR reaches the EnvironmentFile verbatim,
+            ## so reject any value whose charset could carry a newline (Whonix/kloak#59).
+            if xdg_runtime_dir_re.fullmatch(current_process_env_str):
                 xdg_runtime_dir_set.add(current_process_env_str)
 
     wayland_socket_list: list[tuple[str, str]] = []
@@ -299,7 +327,10 @@ def scan(do_log: bool) -> bool:
                     ## attempt to determine the file type of a FUSE
                     ## mountpoint.
                     continue
-                if not xdg_runtime_dir_entry.name.startswith("wayland-"):
+                ## See wayland_display_re: the socket name becomes WAYLAND_DISPLAY in the same
+                ## EnvironmentFile, so require the wayland-<name> shape with a newline-free
+                ## charset rather than a bare startswith (Whonix/kloak#59).
+                if not wayland_display_re.fullmatch(xdg_runtime_dir_entry.name):
                     continue
                 wayland_socket_list.append(
                     (str(xdg_runtime_dir), xdg_runtime_dir_entry.name)
@@ -344,9 +375,9 @@ def scan(do_log: bool) -> bool:
             "r+",
             encoding="utf-8",
         ) as output_file:
-            print(f"XDG_RUNTIME_DIR={xdg_runtime_dir_var}", file=output_file)
-            print(f"WAYLAND_DISPLAY={wayland_display_var}", file=output_file)
-            print("KLOAK_EXIT_ON_WL_CONNECT_FAILURE=1", file=output_file)
+            write_env_line(output_file, "XDG_RUNTIME_DIR", xdg_runtime_dir_var)
+            write_env_line(output_file, "WAYLAND_DISPLAY", wayland_display_var)
+            write_env_line(output_file, "KLOAK_EXIT_ON_WL_CONNECT_FAILURE", "1")
     except Exception as e:
         log_error(
             do_log,
