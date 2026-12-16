@@ -62,6 +62,7 @@ import sys
 import subprocess
 import re
 import socket
+import stat
 import struct
 import logging
 import time
@@ -296,13 +297,17 @@ def scan(do_log: bool) -> bool:
     ## /proc/<pid> is set by the kernel from the process credentials and cannot be forged by the
     ## owner, so the derived path is a root-built string over one integer: it cannot carry a
     ## newline or any other EnvironmentFile metacharacter, and needs no charset validation.
+    compositor_pids: set[str] = set()
     xdg_runtime_dir_set: set[str] = set()
     for pid_str in wl_pid_str_list:
         try:
             compositor_uid: int = Path(f"/proc/{pid_str}").stat().st_uid
         except Exception:
-            ## Logging not desirable here, process may have terminated.
+            ## Logging not desirable here, process may have terminated. A pid whose /proc entry
+            ## is already gone is NOT added, so a stale socket still reporting that pid (a leaked
+            ## listening fd, or a reused pid) cannot authenticate below.
             continue
+        compositor_pids.add(pid_str)
         xdg_runtime_dir_set.add(f"/run/user/{compositor_uid}")
 
     wayland_socket_list: list[tuple[str, str]] = []
@@ -311,12 +316,19 @@ def scan(do_log: bool) -> bool:
         try:
             for xdg_runtime_dir_entry in xdg_runtime_dir_path.iterdir():
                 try:
-                    if not xdg_runtime_dir_entry.is_socket():
-                        continue
+                    ## lstat, NOT is_socket(): is_socket() FOLLOWS a symlink. find_wl_compositor
+                    ## runs as root, so it would follow a symlink an unprivileged owner planted in
+                    ## their own 0700 /run/user/<uid> to ANOTHER user's socket -- binding the
+                    ## victim's compositor pid to the attacker's directory, which is then written
+                    ## as XDG_RUNTIME_DIR and swapped for an attacker socket before kloak connects
+                    ## (a cross-uid input-injection hijack). A real compositor socket is never a
+                    ## symlink; require S_ISSOCK on the entry itself.
+                    entry_mode: int = xdg_runtime_dir_entry.lstat().st_mode
                 except Exception:
-                    ## Logging not desirable here, this can error out if we
-                    ## attempt to determine the file type of a FUSE
-                    ## mountpoint.
+                    ## Logging not desirable here, the entry may have been deleted out from under
+                    ## us, or be an unreadable FUSE mountpoint.
+                    continue
+                if not stat.S_ISSOCK(entry_mode):
                     continue
                 ## See wayland_display_re: the socket name becomes WAYLAND_DISPLAY in the same
                 ## EnvironmentFile, so require the wayland-<name> shape with a newline-free
@@ -341,11 +353,12 @@ def scan(do_log: bool) -> bool:
         if socket_pid is None:
             continue
 
-        ## Accept the socket only when its LISTENING PEER is one of the active-VT compositors
-        ## (kernel SO_PEERCRED pid). The socket lives in /run/user/<uid>, a 0700 tmpfs owned by
-        ## that uid, so the owner cannot plant a decoy there and the kernel-vouched pid identifies
-        ## the compositor; no owner-controlled value steers kloak to a wrong socket.
-        if socket_pid not in wl_pid_str_list:
+        ## Accept the socket only when its LISTENING PEER is a still-live active-VT compositor
+        ## (kernel SO_PEERCRED pid, in compositor_pids). The entry is a real socket (not a
+        ## symlink, checked above) in /run/user/<uid>, a 0700 tmpfs owned by that uid, so only
+        ## that uid could have created it; combined with the live-pid check, no owner-controlled
+        ## value steers kloak to a wrong socket.
+        if socket_pid not in compositor_pids:
             continue
         xdg_runtime_dir_var = wayland_socket_item[0]
         wayland_display_var = wayland_socket_item[1]
