@@ -297,8 +297,12 @@ def scan(do_log: bool) -> bool:
     ## /proc/<pid> is set by the kernel from the process credentials and cannot be forged by the
     ## owner, so the derived path is a root-built string over one integer: it cannot carry a
     ## newline or any other EnvironmentFile metacharacter, and needs no charset validation.
-    compositor_pids: set[str] = set()
-    xdg_runtime_dir_set: set[str] = set()
+    ## Map each still-live compositor pid to the runtime dir its KERNEL-CURRENT owner uid owns.
+    ## This is the binding the selection below enforces: a socket is accepted only when it lives
+    ## in the very /run/user/<uid> that its listening pid's uid owns. st_uid is the current euid
+    ## (not SO_PEERCRED's frozen uid), so a compositor that drops privileges after listen() is
+    ## still matched.
+    compositor_pid_to_dir: dict[str, str] = {}
     for pid_str in wl_pid_str_list:
         try:
             compositor_uid: int = Path(f"/proc/{pid_str}").stat().st_uid
@@ -307,8 +311,8 @@ def scan(do_log: bool) -> bool:
             ## is already gone is NOT added, so a stale socket still reporting that pid (a leaked
             ## listening fd, or a reused pid) cannot authenticate below.
             continue
-        compositor_pids.add(pid_str)
-        xdg_runtime_dir_set.add(f"/run/user/{compositor_uid}")
+        compositor_pid_to_dir[pid_str] = f"/run/user/{compositor_uid}"
+    xdg_runtime_dir_set: set[str] = set(compositor_pid_to_dir.values())
 
     wayland_socket_list: list[tuple[str, str]] = []
     for xdg_runtime_dir in xdg_runtime_dir_set:
@@ -316,13 +320,13 @@ def scan(do_log: bool) -> bool:
         try:
             for xdg_runtime_dir_entry in xdg_runtime_dir_path.iterdir():
                 try:
-                    ## lstat, NOT is_socket(): is_socket() FOLLOWS a symlink. find_wl_compositor
-                    ## runs as root, so it would follow a symlink an unprivileged owner planted in
-                    ## their own 0700 /run/user/<uid> to ANOTHER user's socket -- binding the
-                    ## victim's compositor pid to the attacker's directory, which is then written
-                    ## as XDG_RUNTIME_DIR and swapped for an attacker socket before kloak connects
-                    ## (a cross-uid input-injection hijack). A real compositor socket is never a
-                    ## symlink; require S_ISSOCK on the entry itself.
+                    ## lstat, NOT is_socket(): is_socket() FOLLOWS a symlink. A real compositor
+                    ## socket is never a symlink, so reject symlinked entries cheaply here. This is
+                    ## a sanity filter, NOT the security boundary -- it does not close the
+                    ## lstat-vs-connect race (connect() on the pathname re-resolves and would follow
+                    ## a symlink swapped in afterwards). The cross-uid hijack is closed by the
+                    ## pid->dir binding at selection time below, which rejects a socket whose
+                    ## listening pid's uid does not own the directory the socket sits in.
                     entry_mode: int = xdg_runtime_dir_entry.lstat().st_mode
                 except Exception:
                     ## Logging not desirable here, the entry may have been deleted out from under
@@ -353,12 +357,16 @@ def scan(do_log: bool) -> bool:
         if socket_pid is None:
             continue
 
-        ## Accept the socket only when its LISTENING PEER is a still-live active-VT compositor
-        ## (kernel SO_PEERCRED pid, in compositor_pids). The entry is a real socket (not a
-        ## symlink, checked above) in /run/user/<uid>, a 0700 tmpfs owned by that uid, so only
-        ## that uid could have created it; combined with the live-pid check, no owner-controlled
-        ## value steers kloak to a wrong socket.
-        if socket_pid not in compositor_pids:
+        ## Accept the socket only when its LISTENING PEER (kernel SO_PEERCRED pid) is a still-live
+        ## active-VT compositor WHOSE OWNER UID OWNS the directory the socket sits in. This pid->dir
+        ## binding is the cross-uid security gate: a decoy -- a symlink an unprivileged owner plants
+        ## in their own 0700 /run/user/<attacker>, or any cross-directory alias, resolving to the
+        ## victim compositor's pid -- is rejected because that pid's uid owns /run/user/<victim>,
+        ## not /run/user/<attacker> where the entry lives. A same-uid owner redirecting kloak within
+        ## their OWN session (swapping their own socket between this check and kloak's later connect)
+        ## is a pre-existing, out-of-scope race: it crosses no privilege boundary (see the module
+        ## docstring on malicious fooling by someone who already owns the session).
+        if compositor_pid_to_dir.get(socket_pid) != wayland_socket_item[0]:
             continue
         xdg_runtime_dir_var = wayland_socket_item[0]
         wayland_display_var = wayland_socket_item[1]
