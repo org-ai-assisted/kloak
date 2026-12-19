@@ -2312,10 +2312,17 @@ static void applayer_sandbox_init(void) {
 
   /*
    * MS_RDONLY is ignored when initially mounting a dir with MS_BIND, so we
-   * need to remount it to set it read-only.
+   * need to remount it to set it read-only. On a hardened host the source fs
+   * carries nosuid,nodev,noexec (remount-secure); entering the user + mount
+   * namespace LOCKS those flags, so the remount must re-assert them -- a
+   * remount that omits a locked flag is read as an attempt to DROP it and
+   * returns EPERM. Adding a restriction the source lacks never fails, so we
+   * also re-assert MS_NOSYMFOLLOW to match the sandbox tmpfs above. Atime
+   * flags are left unspecified (preserved on a bind remount).
    */
-  if (mount("", "/tmp/usr/share/X11/xkb", "", MS_REMOUNT | MS_BIND | MS_RDONLY,
-    NULL) == -1) {
+  if (mount("", "/tmp/usr/share/X11/xkb", "",
+    MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC
+    | MS_NOSYMFOLLOW, NULL) == -1) {
     err(1, "FATAL ERROR: Could not make XKB bind-mount read-only");
   }
 
