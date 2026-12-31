@@ -169,3 +169,11 @@ not re-litigated.
   not a leak, out of scope. Screen geometry is already public to every client on
   the compositor. TODO removed; do not re-raise or rewrite the ambiguous-direction
   resolution.
+- `find_wl_compositor` reads `XDG_RUNTIME_DIR` from the compositor's
+  `/proc/<pid>/environ`: intended, it is the most correct source. A value with a
+  line break is refused (Whonix/kloak#59); `/run/user/<uid>` is only the fallback.
+  Do not derive the directory from the owner uid alone.
+- `find_wl_compositor` follows symlinked sockets (`Path.is_socket()`): intended,
+  with no known security benefit from rejecting them. Do not switch to `lstat()`.
+- No `MS_NOSYMFOLLOW` on the sandbox's XKB bind mount: intended.
+  `/usr/share/X11/xkb` contains upstream symlinks that must keep working.
