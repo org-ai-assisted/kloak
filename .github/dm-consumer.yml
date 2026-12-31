@@ -33,3 +33,6 @@ dist-ai-tests:
   ## xkbcommon dev headers + wayland-scanner (libwayland-bin) compile and link
   ## the harness exactly as kloak builds; pkg-config locates them.
   apt-packages: "python3 make cbmc gcc clang libclang-rt-dev libc6-dev libwayland-bin libwayland-dev libinput-dev libevdev-dev libxkbcommon-dev libcap-dev pkg-config"
+  ## kloak-tests-e2e needs root and /dev/uinput, so it runs in the sandbox only,
+  ## not in CI. Without wev, the tests that measure the input delay are skipped.
+  sandbox-apt-packages: "labwc wev python3-evdev apparmor"
