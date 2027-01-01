@@ -7,8 +7,8 @@
 ## rely on helper-scripts to avoid creating internal build dependencies between
 ## Kicksecure/Whonix components.
 ##
-## TODO: This is getting to the complexity where we might want to consider
-## using GNU Autotools...
+## TODO HUMAN ONLY: This is getting to the complexity where we might want to
+## consider using GNU Autotools or CMake...
 
 set -o errexit
 set -o nounset
