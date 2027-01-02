@@ -173,6 +173,7 @@ not re-litigated.
   `/proc/<pid>/environ`: intended, it is the most correct source. A value with a
   line break is refused (Whonix/kloak#59); `/run/user/<uid>` is only the fallback.
   Do not derive the directory from the owner uid alone.
+  Do not refuse other characters.
 - `find_wl_compositor` follows symlinked sockets (`Path.is_socket()`): intended,
   with no known security benefit from rejecting them. Do not switch to `lstat()`.
 - No `MS_NOSYMFOLLOW` on the sandbox's XKB bind mount: intended.
