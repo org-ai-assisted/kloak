@@ -90,6 +90,10 @@ kloak_env_save_str: str = "/run/kloak_wl_compositor_data"
 
 wayland_display_re: Pattern[str] = re.compile(r"wayland-[A-Za-z0-9._-]+")
 
+## systemd interprets backslashes, quotes and outer whitespace in an
+## environment file, so only plain absolute paths are supported.
+xdg_runtime_dir_re: Pattern[str] = re.compile(r"/[A-Za-z0-9._/-]*")
+
 
 def write_env_line(output_file: TextIO, key: str, value: str) -> None:
     """
@@ -303,9 +307,7 @@ def scan(do_log: bool) -> bool:
                 ## in its environment file.
                 continue
             if current_process_env_str != "":
-                if not any(
-                    x in current_process_env_str for x in ["\n", "\r"]
-                ):
+                if xdg_runtime_dir_re.fullmatch(current_process_env_str):
                     target_xdg_runtime_dir = current_process_env_str
                 else:
                     target_xdg_runtime_dir = "UNSAFE"
