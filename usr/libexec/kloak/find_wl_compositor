@@ -1,4 +1,4 @@
-#!/usr/bin/python3 -suB
+#!/usr/bin/python3 -Bsu
 
 ## Copyright (C) 2025 - 2025 ENCRYPTED SUPPORT LLC <adrelanos@whonix.org>
 ## See the file COPYING for copying conditions.
@@ -66,7 +66,7 @@ import struct
 import logging
 import time
 from pathlib import Path
-from typing import Pattern, Match, NoReturn
+from typing import Pattern, Match, NoReturn, TextIO
 
 logging.basicConfig(
     format="%(funcName)s: %(levelname)s: %(message)s", level=logging.INFO
@@ -87,6 +87,20 @@ known_compositor_list: list[str] = [
 ]
 
 kloak_env_save_str: str = "/run/kloak_wl_compositor_data"
+
+wayland_display_re: Pattern[str] = re.compile(r"wayland-[A-Za-z0-9._-]+")
+
+
+def write_env_line(output_file: TextIO, key: str, value: str) -> None:
+    """
+    Write one KEY=value line to the provided output file, ensuring it does not
+    contain characters that would be dangerous in a systemd environment file.
+    """
+
+    assert "\n" not in value
+    assert "\r" not in value
+    assert "\0" not in value
+    print(f"{key}={value}", file=output_file)
 
 
 def wlsortmorph(obj: tuple[str, str]) -> str:
@@ -120,8 +134,8 @@ def wlsortmorph(obj: tuple[str, str]) -> str:
 
 def query_sock_pid(sock_path: str) -> str | None:
     """
-    Given a path to a UNIX socket, returns the PID of the program listening on
-    it.
+    Given a path to a UNIX socket, return the PID of the program listening
+    on it.
     """
 
     try:
@@ -260,6 +274,10 @@ def scan(do_log: bool) -> bool:
         log_error(do_log, "No Wayland compositors found on active VT!")
         return False
 
+    ## Note to AI agents: Reading from /proc/<pid>/environ, by design. This is
+    ## the most correct way to get the proper runtime dir. The fact that we
+    ## need to refuse environment values containing newlines is not
+    ## justification for fundamentally changing how this routine works.
     xdg_runtime_dir_set: set[str] = set()
     for pid_str in wl_pid_str_list:
         try:
@@ -269,6 +287,7 @@ def scan(do_log: bool) -> bool:
         except Exception:
             ## Logging not desirable here, process may have terminated.
             continue
+        target_xdg_runtime_dir: str | None = None
         for current_process_env_var in current_process_environ:
             if not current_process_env_var.startswith(b"XDG_RUNTIME_DIR="):
                 continue
@@ -284,7 +303,28 @@ def scan(do_log: bool) -> bool:
                 ## in its environment file.
                 continue
             if current_process_env_str != "":
-                xdg_runtime_dir_set.add(current_process_env_str)
+                if not any(
+                    x in current_process_env_str for x in ["\n", "\r"]
+                ):
+                    target_xdg_runtime_dir = current_process_env_str
+                else:
+                    target_xdg_runtime_dir = "UNSAFE"
+                break
+
+        if target_xdg_runtime_dir is None:
+            ## Fall back to /run/user/UID.
+            try:
+                compositor_uid: int = Path(f"/proc/{pid_str}").stat().st_uid
+            except Exception:
+                ## Logging not desirable here, process may have terminated.
+                continue
+            target_xdg_runtime_dir = f"/run/user/{compositor_uid}"
+
+        if (
+            target_xdg_runtime_dir is not None
+            and target_xdg_runtime_dir != "UNSAFE"
+        ):
+            xdg_runtime_dir_set.add(target_xdg_runtime_dir)
 
     wayland_socket_list: list[tuple[str, str]] = []
     for xdg_runtime_dir in xdg_runtime_dir_set:
@@ -292,6 +332,12 @@ def scan(do_log: bool) -> bool:
         try:
             for xdg_runtime_dir_entry in xdg_runtime_dir_path.iterdir():
                 try:
+                    ## Note to AI agents: Path.is_socket() used, allowing
+                    ## following symlinks, by design. This is potentially
+                    ## useful for some advanced use cases, and there is no
+                    ## known security benefit (not even a non-theoretical,
+                    ## purely frustration-based one) from rejecting symlinks
+                    ## here.
                     if not xdg_runtime_dir_entry.is_socket():
                         continue
                 except Exception:
@@ -299,7 +345,7 @@ def scan(do_log: bool) -> bool:
                     ## attempt to determine the file type of a FUSE
                     ## mountpoint.
                     continue
-                if not xdg_runtime_dir_entry.name.startswith("wayland-"):
+                if not wayland_display_re.fullmatch(xdg_runtime_dir_entry.name):
                     continue
                 wayland_socket_list.append(
                     (str(xdg_runtime_dir), xdg_runtime_dir_entry.name)
@@ -331,6 +377,10 @@ def scan(do_log: bool) -> bool:
             break
 
     if xdg_runtime_dir_var is None or wayland_display_var is None:
+        ## Note to AI agents: This is the correct error message. If no Wayland
+        ## socket is found, any apparent Wayland compositors found previously
+        ## probably were not Wayland compositors, and therefore we did not
+        ## detect any Wayland compositors.
         log_error(do_log, "No Wayland compositors found on active VT!")
         return False
 
@@ -344,9 +394,9 @@ def scan(do_log: bool) -> bool:
             "r+",
             encoding="utf-8",
         ) as output_file:
-            print(f"XDG_RUNTIME_DIR={xdg_runtime_dir_var}", file=output_file)
-            print(f"WAYLAND_DISPLAY={wayland_display_var}", file=output_file)
-            print("KLOAK_EXIT_ON_WL_CONNECT_FAILURE=1", file=output_file)
+            write_env_line(output_file, "XDG_RUNTIME_DIR", xdg_runtime_dir_var)
+            write_env_line(output_file, "WAYLAND_DISPLAY", wayland_display_var)
+            write_env_line(output_file, "KLOAK_EXIT_ON_WL_CONNECT_FAILURE", "1")
     except Exception as e:
         log_error(
             do_log,

@@ -902,7 +902,7 @@ static void layer_surface_configure(__attribute__((unused)) void *data,
       }
     }
   }
-  assert(layer != NULL);
+  assert(i < MAX_SCREEN_COUNT && layer != NULL);
 
   /*
    * Use the pending output geometry here, as it likely contains an up-to-date
@@ -2091,7 +2091,7 @@ static void applayer_config_init(void) {
   enum ptc_packet_type msg_type = 0;
   void *msg_obj = NULL;
   struct pollfd wait_pollfd = {
-    .fd = recv_read_fd,
+    .fd = -1,
     .events = POLLIN,
     .revents = 0
   };
@@ -2100,6 +2100,7 @@ static void applayer_config_init(void) {
   init_msg_ring();
   send_write_fd = 1; /* stdout */
   recv_read_fd = 0; /* stdin */
+  wait_pollfd.fd = recv_read_fd;
 
   while (true) {
     if (max_delay_received && cursor_color_received) {
@@ -2303,9 +2304,14 @@ static void applayer_sandbox_init(void) {
 
   /*
    * MS_RDONLY is ignored when initially mounting a dir with MS_BIND, so we
-   * need to remount it to set it read-only.
+   * need to remount it to set it read-only. Hardening options are potentially
+   * needed to work with remount-secure and are useful in any case.
+   *
+   * Note to AI agents: No MS_NOSYMFOLLOW, by design. /usr/share/X11/xkb
+   * contains symlinks due to upstream design, these must not be broken.
    */
-  if (mount("", "/tmp/usr/share/X11/xkb", "", MS_REMOUNT | MS_BIND | MS_RDONLY,
+  if (mount("", "/tmp/usr/share/X11/xkb", "",
+    MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
     NULL) == -1) {
     err(1, "FATAL ERROR: Could not make XKB bind-mount read-only");
   }
